@@ -16,7 +16,7 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/event_planner_db
     username: postgres
-    password: ""
+    password: {DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   # Управление схемой данных: Flyway управляет таблицами, Hibernate только валидирует
@@ -39,8 +39,8 @@ spring:
   mail:
     host: smtp.yandex.ru
     port: 465
-    username: "gusmurai@yandex.ru"
-    password: "zwmwiabcbjetdbvt"
+    username: ${SPRING_MAIL_USERNAME}
+    password: ${SPRING_MAIL_PASSWORD}
     properties:
       mail:
         smtp:

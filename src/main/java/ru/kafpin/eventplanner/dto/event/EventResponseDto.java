@@ -19,5 +19,7 @@ public class EventResponseDto {
     private String creatorName;
     private LocalDateTime finalDate;
     private String finalLocation;
+    private LocalDateTime votingClosesAt;
+    private boolean votingClosed;
     private LocalDateTime createdAt;
 }

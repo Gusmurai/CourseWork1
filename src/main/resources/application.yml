@@ -16,7 +16,7 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/event_planner_db
     username: postgres
-    password: {DB_PASSWORD}
+    password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   # Управление схемой данных: Flyway управляет таблицами, Hibernate только валидирует
@@ -47,6 +47,8 @@ spring:
           auth: true
           ssl:
             enable: true
+          starttls:
+            enable: false
           connectiontimeout: 5000
           timeout: 5000
           writetimeout: 5000

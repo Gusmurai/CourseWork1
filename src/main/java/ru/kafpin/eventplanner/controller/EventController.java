@@ -1,6 +1,8 @@
 package ru.kafpin.eventplanner.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -32,6 +34,7 @@ public class EventController {
 
     @PostMapping
     @Operation(summary = "Создать мероприятие (с возможностью развернуть шаблон)")
+    @ApiResponse(responseCode = "201", description = "Мероприятие создано", useReturnTypeSchema = true)
     public ResponseEntity<EventResponseDto> createEvent(@Valid @RequestBody CreateEventRequestDto request) {
         User currentUser = SecurityUtils.getCurrentUser();
         return new ResponseEntity<>(eventService.createEvent(currentUser.getUserId(), request), HttpStatus.CREATED);
@@ -59,6 +62,8 @@ public class EventController {
 
     @PostMapping("/{eventId}/invitations")
     @Operation(summary = "Пригласить пользователей на мероприятие")
+    @ApiResponse(responseCode = "201", description = "Запрос обработан, ответ содержит число новых приглашений",
+            useReturnTypeSchema = true)
     public ResponseEntity<InviteResponseDto> inviteUsers(@PathVariable Long eventId, @Valid @RequestBody InviteRequestDto request) {
         User currentUser = SecurityUtils.getCurrentUser();
         int invitedCount = eventService.inviteUsers(eventId, currentUser.getUserId(), request.getUserIds());
@@ -85,9 +90,19 @@ public class EventController {
 
 
     @GetMapping("/{eventId}/members")
-    @Operation(summary = "Получить список подтвердивших участие для назначения помощников")
+    @Operation(summary = "Получить список подтвердивших участие")
     public List<EventMemberResponseDto> getMembers(@PathVariable Long eventId) {
         return eventService.getMembers(eventId, SecurityUtils.getCurrentUser().getUserId());
+    }
+
+    @DeleteMapping("/{eventId}/members/{targetUserId}")
+    @Operation(summary = "Исключить участника из мероприятия",
+            description = "Доступно организатору открытого мероприятия. "
+                    + "Участника с действующими или выполненными бронями по текущим задачам исключить нельзя.")
+    @ApiResponse(responseCode = "204", description = "Участник исключен или уже отсутствует", content = @Content)
+    public ResponseEntity<Void> removeMember(@PathVariable Long eventId, @PathVariable Long targetUserId) {
+        eventService.removeMember(eventId, SecurityUtils.getCurrentUser().getUserId(), targetUserId);
+        return ResponseEntity.noContent().build();
     }
 
     @PutMapping("/{eventId}/members/{targetUserId}/role")

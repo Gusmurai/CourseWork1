@@ -1,0 +1,8 @@
+CREATE TABLE user_avatars (
+    user_id BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    photo BYTEA NOT NULL
+);
+
+ALTER TABLE event_templates ADD COLUMN is_public BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE events ADD COLUMN voting_closes_at TIMESTAMP;
+ALTER TABLE events ADD COLUMN voting_closed BOOLEAN NOT NULL DEFAULT FALSE;

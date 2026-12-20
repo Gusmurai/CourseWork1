@@ -83,6 +83,24 @@ class VotingServiceTest {
     }
 
     @Test
+    void organizerCanFinalizeOnlyLocationWhenDateWasSetDirectly() {
+        stubMember(EventMemberRole.ORGANIZER);
+        when(eventRepository.findForUpdate(EVENT_ID)).thenReturn(Optional.of(event));
+        when(optionRepository.findById(LOCATION_ID))
+                .thenReturn(Optional.of(option(event, LOCATION_ID, OptionType.LOCATION, "Парк")));
+        var existingDate = LocalDateTime.now().plusDays(1);
+        event.setFinalDate(existingDate);
+        var request = new FinalizeVotingRequestDto();
+        request.setLocationOptionId(LOCATION_ID);
+
+        service.finalizeVoting(EVENT_ID, USER_ID, request);
+
+        assertThat(event.getFinalDate()).isEqualTo(existingDate);
+        assertThat(event.getFinalLocation()).isEqualTo("Парк");
+        assertThat(event.getStatus()).isEqualTo(EventStatus.CONFIRMED);
+    }
+
+    @Test
     void invalidDateLeavesTheEventUnconfirmed() {
         stubFinalize(option(event, DATE_ID, OptionType.DATE_TIME, "Некорректная дата"));
 

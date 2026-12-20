@@ -48,6 +48,12 @@ public class Event {
     @Column(name = "final_location")
     private String finalLocation;
 
+    @Column(name = "voting_closes_at")
+    private LocalDateTime votingClosesAt;
+
+    @Column(name = "voting_closed", nullable = false)
+    private boolean votingClosed;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 

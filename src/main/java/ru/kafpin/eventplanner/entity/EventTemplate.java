@@ -37,6 +37,13 @@ public class EventTemplate {
     @Column(name = "is_system", nullable = false)
     private Boolean isSystem;
 
+    @Column(name = "is_public", nullable = false)
+    private boolean isPublic;
+
+    public boolean isAvailableTo(Long userId) {
+        return Boolean.TRUE.equals(isSystem) || isPublic || creator.getUserId().equals(userId);
+    }
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 

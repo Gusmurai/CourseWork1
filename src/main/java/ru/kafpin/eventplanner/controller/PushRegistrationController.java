@@ -1,5 +1,7 @@
 package ru.kafpin.eventplanner.controller;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -18,10 +20,13 @@ import ru.kafpin.eventplanner.config.security.SecurityUtils;
 @RestController
 @RequestMapping("/api/users/me/push-tokens")
 @RequiredArgsConstructor
+@Tag(name = "Регистрация устройств для уведомлений",
+        description = "Привязка токена Firebase устройства к учетной записи для доставки push-уведомлений")
 public class PushRegistrationController {
     private final JdbcTemplate jdbc;
 
     @PutMapping
+    @Operation(summary = "Привязать токен устройства к текущему пользователю")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void register(@Valid @RequestBody PushToken request) {
         jdbc.update("""
@@ -31,6 +36,7 @@ public class PushRegistrationController {
     }
 
     @DeleteMapping
+    @Operation(summary = "Отвязать токен устройства от текущего пользователя")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void unregister(@Valid @RequestBody PushToken request) {
         jdbc.update("DELETE FROM push_registrations WHERE token = ? AND user_id = ?",

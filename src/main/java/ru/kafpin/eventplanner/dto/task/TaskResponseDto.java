@@ -14,6 +14,10 @@ public class TaskResponseDto {
     private Long taskId;
     private String title;
     private String description;
+    private Integer categoryId;
+    private Integer unitId;
+    private boolean editable;
+    private boolean deletable;
     private String categoryName;
     private String unitShortName;
     private BigDecimal requiredQuantity;

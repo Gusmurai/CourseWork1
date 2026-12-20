@@ -1,6 +1,7 @@
 package ru.kafpin.eventplanner.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +26,7 @@ public class ChatController {
 
     @PostMapping
     @Operation(summary = "Отправить сообщение в чат мероприятия")
+    @ApiResponse(responseCode = "201", description = "Сообщение отправлено", useReturnTypeSchema = true)
     public ResponseEntity<ChatMessageResponseDto> sendMessage(
             @PathVariable Long eventId,
             @Valid @RequestBody SendChatMessageRequestDto request) {

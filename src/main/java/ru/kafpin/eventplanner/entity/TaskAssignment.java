@@ -45,6 +45,9 @@ public class TaskAssignment {
     @Column(name = "completed_at")
     private LocalDateTime completedAt;
 
+    @Column(name = "completed_on_time")
+    private Boolean completedOnTime;
+
     @PrePersist
     protected void onCreate() {
         if (this.createdAt == null) {

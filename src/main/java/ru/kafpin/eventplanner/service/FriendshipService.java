@@ -8,6 +8,7 @@ import ru.kafpin.eventplanner.dto.friend.FriendResponseDto;
 import ru.kafpin.eventplanner.entity.Friendship;
 import ru.kafpin.eventplanner.entity.User;
 import ru.kafpin.eventplanner.entity.enums.FriendshipStatus;
+import ru.kafpin.eventplanner.entity.enums.Role;
 import ru.kafpin.eventplanner.entity.key.FriendshipId;
 import ru.kafpin.eventplanner.exception.AppException;
 import ru.kafpin.eventplanner.repository.FriendshipRepository;
@@ -35,6 +36,9 @@ public class FriendshipService {
                 .orElseThrow(() -> new AppException("Отправитель не найден", HttpStatus.NOT_FOUND));
         User receiver = users.stream().filter(user -> user.getUserId().equals(receiverId)).findFirst()
                 .orElseThrow(() -> new AppException("Получатель не найден", HttpStatus.NOT_FOUND));
+        if (sender.getRole() == Role.ROLE_ADMIN || receiver.getRole() == Role.ROLE_ADMIN) {
+            throw new AppException("Для администратора заявки в друзья недоступны", HttpStatus.FORBIDDEN);
+        }
 
         FriendshipId id1 = new FriendshipId(senderId, receiverId);
         FriendshipId id2 = new FriendshipId(receiverId, senderId);
@@ -61,7 +65,8 @@ public class FriendshipService {
         Friendship friendship = friendshipRepository.findForUpdate(id)
                 .orElseThrow(() -> new AppException("Заявка в друзья не найдена", HttpStatus.NOT_FOUND));
 
-        if (!friendship.getReceiver().getUserId().equals(currentUserId)) {
+        if (!friendship.getReceiver().getUserId().equals(currentUserId)
+                || friendship.getSender().getRole() == Role.ROLE_ADMIN) {
             throw new AppException("У вас нет прав на ответ по этой заявке", HttpStatus.FORBIDDEN);
         }
         if (friendship.getStatus() != FriendshipStatus.PENDING) {
@@ -81,7 +86,9 @@ public class FriendshipService {
     public List<FriendResponseDto> getFriendsList(Long userId, FriendshipStatus status) {
         List<Friendship> friendships = friendshipRepository.findAllUserFriendsByStatus(userId, status);
 
-        return friendships.stream().map(f -> {
+        return friendships.stream()
+                .filter(f -> f.getSender().getRole() != Role.ROLE_ADMIN && f.getReceiver().getRole() != Role.ROLE_ADMIN)
+                .map(f -> {
             boolean isSender = f.getSender().getUserId().equals(userId);
             User friend = isSender ? f.getReceiver() : f.getSender();
 
@@ -95,5 +102,18 @@ public class FriendshipService {
                     .isIncomingRequest(!isSender && f.getStatus() == FriendshipStatus.PENDING)
                     .build();
         }).collect(Collectors.toList());
+    }
+
+    @Transactional
+    public void removeFriend(Long userId, Long friendId) {
+        if (userId.equals(friendId)) return;
+        userRepository.findForFriendRequest(List.of(userId, friendId));
+        var outgoing = new FriendshipId(userId, friendId);
+        var incoming = new FriendshipId(friendId, userId);
+        for (var id : List.of(outgoing, incoming)) {
+            friendshipRepository.findForUpdate(id)
+                    .filter(friendship -> friendship.getStatus() == FriendshipStatus.ACCEPTED)
+                    .ifPresent(friendshipRepository::delete);
+        }
     }
 }

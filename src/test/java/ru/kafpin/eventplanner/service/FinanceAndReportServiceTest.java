@@ -1,16 +1,24 @@
 package ru.kafpin.eventplanner.service;
 
+import com.lowagie.text.pdf.PdfReader;
+import com.lowagie.text.pdf.parser.PdfTextExtractor;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import ru.kafpin.eventplanner.dto.finance.DisciplineReportDto;
 import ru.kafpin.eventplanner.dto.finance.FinanceSummaryResponseDto;
 import ru.kafpin.eventplanner.entity.*;
 import ru.kafpin.eventplanner.entity.enums.AssignmentStatus;
 import ru.kafpin.eventplanner.entity.enums.InvitationStatus;
+import ru.kafpin.eventplanner.entity.key.EventMemberId;
 import ru.kafpin.eventplanner.repository.*;
+
+import java.io.ByteArrayInputStream;
+import java.time.LocalDateTime;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -120,5 +128,50 @@ class FinanceAndReportServiceTest {
         var balance = result.getBalances().get(0);
         // 1 выполнено из 2 (1 выполнено + 1 отменено) = 50.0%
         assertThat(balance.getReliabilityRating()).isEqualTo(50.0);
+    }
+
+    @Test
+    void disciplineReportUsesEventBookingsAndExportsTheSameStatistics() throws Exception {
+        long eventId = 12L;
+        var guest = User.builder().userId(1L).firstName("Анна").lastName("Иванова").build();
+        var newcomer = User.builder().userId(2L).firstName("Ирина").lastName("Петрова").build();
+        var member = EventMember.builder().user(guest).invitationStatus(InvitationStatus.ACCEPTED).build();
+        var newMember = EventMember.builder().user(newcomer).invitationStatus(InvitationStatus.ACCEPTED).build();
+        when(eventMemberRepository.findById(new EventMemberId(eventId, 1L))).thenReturn(Optional.of(member));
+        when(eventRepository.findById(eventId)).thenReturn(Optional.of(Event.builder().title("Пикник").build()));
+        when(eventMemberRepository.findByIdEventId(eventId)).thenReturn(List.of(
+                newMember, member, EventMember.builder().invitationStatus(InvitationStatus.DECLINED).build()));
+
+        var oldDeadline = LocalDateTime.of(2026, 12, 1, 18, 0);
+        var task = Task.builder().deadline(oldDeadline).build();
+        var timely = TaskAssignment.builder().user(guest).status(AssignmentStatus.CONFIRMED_ON_SITE)
+                .task(task).completedAt(oldDeadline).build();
+        var late = TaskAssignment.builder().user(guest).status(AssignmentStatus.COMPLETED)
+                .task(task).completedOnTime(false).completedAt(oldDeadline.minusMinutes(1)).build();
+        var cancelled = TaskAssignment.builder().user(guest).status(AssignmentStatus.CANCELLED).build();
+        var active = TaskAssignment.builder().user(guest).status(AssignmentStatus.BOOKED).build();
+        when(assignmentRepository.findByTaskEventEventId(eventId))
+                .thenReturn(List.of(timely, late, cancelled, active));
+
+        var report = financeService.calculateDisciplineReport(eventId, 1L);
+        assertThat(report.guests()).containsExactly(
+                new DisciplineReportDto.Guest("Анна Иванова", 4, 1, 1, 33.3),
+                new DisciplineReportDto.Guest("Ирина Петрова", 0, 0, 0, null));
+
+        try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(financeService.generateDisciplineExcel(report)))) {
+            assertThat(workbook.getSheetAt(0).getRow(2).getCell(0).getStringCellValue())
+                    .contains("брони этого мероприятия");
+            var row = workbook.getSheetAt(0).getRow(5);
+            assertThat(row.getCell(0).getStringCellValue()).isEqualTo("Анна Иванова");
+            assertThat(row.getCell(1).getNumericCellValue()).isEqualTo(4);
+            assertThat(row.getCell(4).getNumericCellValue()).isCloseTo(0.333, org.assertj.core.data.Offset.offset(0.00001));
+        }
+        var pdf = new PdfReader(financeService.generateDisciplinePdf(report));
+        try {
+            assertThat(new PdfTextExtractor(pdf).getTextFromPage(1))
+                    .contains("брони этого мероприятия", "Анна Иванова", "33,3", "Ирина Петрова");
+        } finally {
+            pdf.close();
+        }
     }
 }

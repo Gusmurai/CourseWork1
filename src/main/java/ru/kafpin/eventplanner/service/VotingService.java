@@ -2,6 +2,7 @@ package ru.kafpin.eventplanner.service;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ru.kafpin.eventplanner.dto.vote.CreateOptionRequestDto;
@@ -32,6 +33,70 @@ public class VotingService {
     private final VoteRepository voteRepository;
     private final EventMemberRepository eventMemberRepository;
     private final UserRepository userRepository;
+
+    @Transactional
+    public void setDeadline(Long eventId, Long userId, LocalDateTime closesAt) {
+        Event event = lockEvent(eventId);
+        requireOrganizer(eventId, userId);
+        if (event.getStatus().isClosed() || !closesAt.isAfter(LocalDateTime.now())) {
+            throw new AppException("Укажите будущий срок для открытого мероприятия", HttpStatus.CONFLICT);
+        }
+        if (event.isVotingClosed() || event.getStatus() == EventStatus.CONFIRMED) {
+            optionRepository.deleteAll(optionRepository.findByEventEventId(eventId));
+        }
+        event.setVotingClosed(false);
+        event.setVotingClosesAt(closesAt);
+        event.setStatus(EventStatus.VOTING);
+    }
+
+    @Scheduled(fixedDelay = 30_000)
+    @Transactional
+    public void closeExpiredPolls() {
+        LocalDateTime now = LocalDateTime.now();
+        for (Long eventId : eventRepository.findExpiredPolls(EventStatus.VOTING, now)) {
+            eventRepository.findForUpdate(eventId).ifPresent(event -> {
+                if (event.getStatus() == EventStatus.VOTING && !event.isVotingClosed()
+                        && event.getVotingClosesAt() != null && !event.getVotingClosesAt().isAfter(now)) {
+                    closePoll(event, now);
+                }
+            });
+        }
+    }
+
+    private void closePoll(Event event, LocalDateTime now) {
+        EventOption date = uniqueWinner(event.getEventId(), OptionType.DATE_TIME, now);
+        EventOption location = uniqueWinner(event.getEventId(), OptionType.LOCATION, now);
+        if (date != null) event.setFinalDate(parseDate(date.getOptionValue()));
+        if (location != null) event.setFinalLocation(location.getOptionValue());
+        event.setVotingClosed(true);
+        if (event.getFinalDate() != null && event.getFinalDate().isAfter(now) && event.getFinalLocation() != null) {
+            event.setStatus(EventStatus.CONFIRMED);
+        }
+    }
+
+    private EventOption uniqueWinner(Long eventId, OptionType type, LocalDateTime now) {
+        EventOption winner = null;
+        long highest = 0;
+        for (EventOption option : optionRepository.findByEventEventId(eventId)) {
+            if (option.getOptionType() != type || (type == OptionType.DATE_TIME && !isUpcoming(option, now))) continue;
+            long votes = voteRepository.countByIdOptionId(option.getOptionId());
+            if (votes > highest) {
+                highest = votes;
+                winner = option;
+            } else if (votes == highest) {
+                winner = null;
+            }
+        }
+        return winner;
+    }
+
+    private boolean isUpcoming(EventOption option, LocalDateTime now) {
+        try {
+            return parseDate(option.getOptionValue()).isAfter(now);
+        } catch (AppException ignored) {
+            return false;
+        }
+    }
 
     @Transactional
     public EventOptionResponseDto addOption(Long eventId, Long userId, CreateOptionRequestDto request) {
@@ -102,29 +167,50 @@ public class VotingService {
 
     @Transactional
     public void finalizeVoting(Long eventId, Long userId, FinalizeVotingRequestDto request) {
-        if (requireParticipant(eventId, userId).getRole() != EventMemberRole.ORGANIZER) {
-            throw new AppException("Только организатор может утверждать дату и место", HttpStatus.FORBIDDEN);
+        requireOrganizer(eventId, userId);
+        Event event = lockEvent(eventId);
+        if (event.getStatus().isClosed() || (event.getStatus() == EventStatus.CONFIRMED && !event.isVotingClosed())) {
+            throw new AppException("Голосование по мероприятию закрыто", HttpStatus.CONFLICT);
         }
-        Event event = lockOpenVoting(eventId);
 
-        EventOption date = requireOption(eventId, request.getDateOptionId(), OptionType.DATE_TIME);
-        EventOption location = requireOption(eventId, request.getLocationOptionId(), OptionType.LOCATION);
-        LocalDateTime selectedDate = parseDate(date.getOptionValue());
-        if (!selectedDate.isAfter(LocalDateTime.now())) {
-            throw new AppException("Дата мероприятия должна быть в будущем", HttpStatus.BAD_REQUEST);
+        if (request.getDateOptionId() == null && request.getLocationOptionId() == null) {
+            throw new AppException("Выберите хотя бы один вариант", HttpStatus.BAD_REQUEST);
+        }
+        EventOption date = request.getDateOptionId() == null ? null
+                : requireOption(eventId, request.getDateOptionId(), OptionType.DATE_TIME);
+        EventOption location = request.getLocationOptionId() == null ? null
+                : requireOption(eventId, request.getLocationOptionId(), OptionType.LOCATION);
+        LocalDateTime selectedDate = date == null ? event.getFinalDate() : parseDate(date.getOptionValue());
+        String selectedLocation = location == null ? event.getFinalLocation() : location.getOptionValue();
+        if (selectedDate == null || !selectedDate.isAfter(LocalDateTime.now()) || selectedLocation == null) {
+            throw new AppException("Укажите будущую дату и место в настройках мероприятия или выберите их в опросе",
+                    HttpStatus.BAD_REQUEST);
         }
         event.setFinalDate(selectedDate);
-        event.setFinalLocation(location.getOptionValue());
+        event.setFinalLocation(selectedLocation);
+        event.setVotingClosed(true);
         event.setStatus(EventStatus.CONFIRMED);
     }
 
     private Event lockOpenVoting(Long eventId) {
-        Event event = eventRepository.findForUpdate(eventId)
-                .orElseThrow(() -> new AppException("Мероприятие не найдено", HttpStatus.NOT_FOUND));
-        if (event.getStatus() != EventStatus.PLANNING && event.getStatus() != EventStatus.VOTING) {
+        Event event = lockEvent(eventId);
+        if ((event.getStatus() != EventStatus.PLANNING && event.getStatus() != EventStatus.VOTING)
+                || event.isVotingClosed()
+                || (event.getVotingClosesAt() != null && !event.getVotingClosesAt().isAfter(LocalDateTime.now()))) {
             throw new AppException("Голосование по мероприятию закрыто", HttpStatus.CONFLICT);
         }
         return event;
+    }
+
+    private Event lockEvent(Long eventId) {
+        return eventRepository.findForUpdate(eventId)
+                .orElseThrow(() -> new AppException("Мероприятие не найдено", HttpStatus.NOT_FOUND));
+    }
+
+    private void requireOrganizer(Long eventId, Long userId) {
+        if (requireParticipant(eventId, userId).getRole() != EventMemberRole.ORGANIZER) {
+            throw new AppException("Только организатор может управлять голосованием", HttpStatus.FORBIDDEN);
+        }
     }
 
     private EventMember requireParticipant(Long eventId, Long userId) {

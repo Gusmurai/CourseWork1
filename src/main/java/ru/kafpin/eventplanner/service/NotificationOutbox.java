@@ -27,6 +27,11 @@ class NotificationOutbox {
         Long eventId = timer == null ? null : timer.eventId();
         LocalDateTime date = timer == null ? null : timer.date();
         jdbc.update("""
+                INSERT INTO notification_inbox(user_id, subject, body, timer_key)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (user_id, timer_key) DO NOTHING
+                """, user.getUserId(), subject, body, key);
+        jdbc.update("""
                 INSERT INTO notification_deliveries(channel, user_id, destination, subject, body,
                                                     timer_key, timer_event_id, timer_event_date)
                 SELECT 'PUSH', user_id, token, ?, ?, ?, ?, ? FROM push_registrations WHERE user_id = ?

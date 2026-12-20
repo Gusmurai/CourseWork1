@@ -23,6 +23,13 @@ public interface EventRepository extends JpaRepository<Event, Long> {
 
     List<Event> findByCreatorUserId(Long creatorId);
 
+    @Query("""
+            select event.eventId from Event event
+            where event.status = :status and event.votingClosed = false and event.votingClosesAt <= :now
+            order by event.eventId
+            """)
+    List<Long> findExpiredPolls(EventStatus status, LocalDateTime now);
+
     // Для фоновых напоминаний за 24 часа
     @EntityGraph(attributePaths = "creator")
     List<Event> findByStatusAndFinalDateBetween(EventStatus status, LocalDateTime start, LocalDateTime end);

@@ -1,6 +1,7 @@
 package ru.kafpin.eventplanner.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -56,6 +57,7 @@ public class AdminController {
 
     @PostMapping("/references/event-types")
     @Operation(summary = "Добавить новый тип мероприятия")
+    @ApiResponse(responseCode = "201", description = "Тип мероприятия создан", useReturnTypeSchema = true)
     public ResponseEntity<EventType> createEventType(@Valid @RequestBody CreateNamedReferenceDto dto) {
         return new ResponseEntity<>(adminService.createEventType(dto), HttpStatus.CREATED);
     }
@@ -75,6 +77,7 @@ public class AdminController {
 
     @PostMapping("/references/task-categories")
     @Operation(summary = "Добавить новую категорию задач")
+    @ApiResponse(responseCode = "201", description = "Категория задач создана", useReturnTypeSchema = true)
     public ResponseEntity<TaskCategory> createTaskCategory(@Valid @RequestBody CreateNamedReferenceDto dto) {
         return new ResponseEntity<>(adminService.createTaskCategory(dto), HttpStatus.CREATED);
     }
@@ -94,6 +97,7 @@ public class AdminController {
 
     @PostMapping("/references/units-of-measure")
     @Operation(summary = "Добавить единицу измерения")
+    @ApiResponse(responseCode = "201", description = "Единица измерения создана", useReturnTypeSchema = true)
     public ResponseEntity<UnitOfMeasure> createUnitOfMeasure(@Valid @RequestBody CreateUnitRequestDto dto) {
         return new ResponseEntity<>(adminService.createUnitOfMeasure(dto), HttpStatus.CREATED);
     }

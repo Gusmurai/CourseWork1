@@ -2,6 +2,7 @@ package ru.kafpin.eventplanner.service;
 
 import ru.kafpin.eventplanner.entity.TaskAssignment;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 /** Статистика надежности по истории броней участника. */
@@ -23,6 +24,13 @@ record AssignmentDiscipline(long completed, long cancelled, long verified, long 
             }
         }
         return new AssignmentDiscipline(completed, cancelled, verified, booked);
+    }
+
+    static boolean isOnTime(TaskAssignment assignment, LocalDateTime completedAt) {
+        if (completedAt == null) return false;
+        var task = assignment.getTask();
+        var deadline = task.getDeadline() != null ? task.getDeadline() : task.getEvent().getFinalDate();
+        return deadline == null || !completedAt.isAfter(deadline);
     }
 
     /** Доля выполненных среди завершившихся броней в процентах. */

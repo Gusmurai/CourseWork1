@@ -1,6 +1,8 @@
 package ru.kafpin.eventplanner.controller;
 
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -11,6 +13,7 @@ import ru.kafpin.eventplanner.config.security.SecurityUtils;
 import ru.kafpin.eventplanner.dto.vote.CreateOptionRequestDto;
 import ru.kafpin.eventplanner.dto.vote.EventOptionResponseDto;
 import ru.kafpin.eventplanner.dto.vote.FinalizeVotingRequestDto;
+import ru.kafpin.eventplanner.dto.vote.VotingDeadlineDto;
 import ru.kafpin.eventplanner.entity.User;
 import ru.kafpin.eventplanner.service.VotingService;
 
@@ -24,8 +27,20 @@ public class VotingController {
 
     private final VotingService votingService;
 
+    @PutMapping("/events/{eventId}/voting-deadline")
+    @Operation(summary = "Установить срок окончания голосования",
+            description = "Организатор указывает будущую дату и время в поле closesAt. "
+                    + "Открытое мероприятие переходит в статус VOTING. При повторном открытии закрытого голосования "
+                    + "или голосования в подтвержденном мероприятии прежние варианты удаляются.")
+    @ApiResponse(responseCode = "204", description = "Срок голосования сохранен", content = @Content)
+    public ResponseEntity<Void> setDeadline(@PathVariable Long eventId, @Valid @RequestBody VotingDeadlineDto request) {
+        votingService.setDeadline(eventId, SecurityUtils.getCurrentUser().getUserId(), request.closesAt());
+        return ResponseEntity.noContent().build();
+    }
+
     @PostMapping("/events/{eventId}/options")
     @Operation(summary = "Добавить вариант для голосования (дата или локация)")
+    @ApiResponse(responseCode = "201", description = "Вариант для голосования добавлен", useReturnTypeSchema = true)
     public ResponseEntity<EventOptionResponseDto> addOption(
             @PathVariable Long eventId,
             @Valid @RequestBody CreateOptionRequestDto request) {
@@ -42,6 +57,7 @@ public class VotingController {
 
     @PostMapping("/options/{optionId}/vote")
     @Operation(summary = "Проголосовать за вариант")
+    @ApiResponse(responseCode = "201", description = "Голос учтен, тело ответа пустое", content = @Content)
     public ResponseEntity<Void> vote(@PathVariable Long optionId) {
         User currentUser = SecurityUtils.getCurrentUser();
         votingService.vote(optionId, currentUser.getUserId());

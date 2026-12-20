@@ -2,6 +2,7 @@ package ru.kafpin.eventplanner.service;
 
 import com.lowagie.text.Document;
 import com.lowagie.text.Font;
+import com.lowagie.text.PageSize;
 import com.lowagie.text.Paragraph;
 import com.lowagie.text.Phrase;
 import com.lowagie.text.pdf.BaseFont;
@@ -13,11 +14,13 @@ import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
+import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Isolation;
+import ru.kafpin.eventplanner.dto.finance.DisciplineReportDto;
 import ru.kafpin.eventplanner.dto.finance.FinanceSummaryResponseDto;
 import ru.kafpin.eventplanner.entity.*;
 import ru.kafpin.eventplanner.entity.enums.AssignmentStatus;
@@ -36,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -56,6 +60,130 @@ public class FinanceAndReportService {
         eventMemberRepository.findById(new EventMemberId(eventId, userId))
                 .filter(member -> member.getInvitationStatus() == InvitationStatus.ACCEPTED)
                 .orElseThrow(() -> new AppException("Смета доступна участникам мероприятия", HttpStatus.FORBIDDEN));
+    }
+
+    private static final String DISCIPLINE_TITLE = "Справка об активности и дисциплине участников";
+    private static final String DISCIPLINE_METHOD = "Учитываются брони этого мероприятия. Индекс = выполнено в срок / "
+            + "(все выполненные + отменённые участником) × 100 %. Без завершённых броней индекс не рассчитывается.";
+    private static final List<String> DISCIPLINE_COLUMNS = List.of(
+            "Участник", "Взято задач (броней)", "Выполнено в срок", "Отменено броней", "Индекс надёжности");
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public DisciplineReportDto calculateDisciplineReport(Long eventId, Long userId) {
+        requireParticipant(eventId, userId);
+        Event event = eventRepository.findById(eventId).orElseThrow();
+        List<User> guests = eventMemberRepository.findByIdEventId(eventId).stream()
+                .filter(member -> member.getInvitationStatus() == InvitationStatus.ACCEPTED)
+                .map(EventMember::getUser)
+                .sorted(Comparator.comparing(User::getLastName).thenComparing(User::getFirstName)
+                        .thenComparing(User::getUserId))
+                .toList();
+        if (guests.isEmpty()) return new DisciplineReportDto(event.getTitle(), List.of());
+
+        var assignmentsByParticipant = assignmentRepository.findByTaskEventEventId(eventId)
+                .stream().collect(Collectors.groupingBy(assignment -> assignment.getUser().getUserId()));
+        List<DisciplineReportDto.Guest> rows = guests.stream().map(guest -> {
+            List<TaskAssignment> assignments = assignmentsByParticipant.getOrDefault(guest.getUserId(), List.of());
+            var discipline = AssignmentDiscipline.from(assignments);
+            long timely = assignments.stream()
+                    .filter(a -> a.getStatus() == AssignmentStatus.COMPLETED
+                            || a.getStatus() == AssignmentStatus.CONFIRMED_ON_SITE)
+                    .filter(a -> a.getCompletedOnTime() != null ? a.getCompletedOnTime()
+                            : AssignmentDiscipline.isOnTime(a, a.getCompletedAt()))
+                    .count();
+            long resolved = discipline.completed() + discipline.cancelled();
+            Double rating = resolved == 0 ? null : Math.round(timely * 1000.0 / resolved) / 10.0;
+            return new DisciplineReportDto.Guest(guest.getFirstName() + " " + guest.getLastName(),
+                    assignments.size(), timely, discipline.cancelled(), rating);
+        }).toList();
+        return new DisciplineReportDto(event.getTitle(), rows);
+    }
+
+    public byte[] generateDisciplineExcel(DisciplineReportDto report) {
+        try (Workbook workbook = new XSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = workbook.createSheet("Активность и дисциплина");
+            sheet.createRow(0).createCell(0).setCellValue(DISCIPLINE_TITLE);
+            sheet.createRow(1).createCell(0).setCellValue(report.eventTitle());
+            var method = sheet.createRow(2);
+            method.createCell(0).setCellValue(DISCIPLINE_METHOD);
+            var wrap = workbook.createCellStyle();
+            wrap.setWrapText(true);
+            method.getCell(0).setCellStyle(wrap);
+            method.setHeightInPoints(32);
+            for (int row = 0; row <= 2; row++) {
+                sheet.addMergedRegion(new CellRangeAddress(row, row, 0, 4));
+            }
+            Row header = sheet.createRow(4);
+            var bold = workbook.createFont();
+            bold.setBold(true);
+            var headerStyle = workbook.createCellStyle();
+            headerStyle.setFont(bold);
+            for (int column = 0; column < DISCIPLINE_COLUMNS.size(); column++) {
+                var cell = header.createCell(column);
+                cell.setCellValue(DISCIPLINE_COLUMNS.get(column));
+                cell.setCellStyle(headerStyle);
+                sheet.setColumnWidth(column, (column == 0 ? 44 : 24) * 256);
+            }
+            var percentage = workbook.createCellStyle();
+            percentage.setDataFormat(workbook.createDataFormat().getFormat("0.0%"));
+            int index = 5;
+            for (var guest : report.guests()) {
+                Row row = sheet.createRow(index++);
+                row.createCell(0).setCellValue(guest.fullName());
+                row.createCell(1).setCellValue(guest.taken());
+                row.createCell(2).setCellValue(guest.completedOnTime());
+                row.createCell(3).setCellValue(guest.cancelled());
+                var rating = row.createCell(4);
+                if (guest.reliabilityIndex() == null) {
+                    rating.setCellValue("—");
+                } else {
+                    rating.setCellValue(guest.reliabilityIndex() / 100);
+                    rating.setCellStyle(percentage);
+                }
+            }
+            sheet.createFreezePane(0, 5);
+            workbook.write(out);
+            return out.toByteArray();
+        } catch (Exception e) {
+            throw new AppException("Ошибка генерации справки Excel", HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    public byte[] generateDisciplinePdf(DisciplineReportDto report) {
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            BaseFont unicode = loadReportFont();
+            Font body = new Font(unicode, 11);
+            Font header = new Font(unicode, 11, Font.BOLD);
+            Document document = new Document(PageSize.A4.rotate());
+            PdfWriter.getInstance(document, out);
+            document.open();
+            try {
+                document.add(new Paragraph(DISCIPLINE_TITLE, new Font(unicode, 16, Font.BOLD)));
+                document.add(new Paragraph(report.eventTitle(), header));
+                document.add(new Paragraph(DISCIPLINE_METHOD, body));
+
+                PdfPTable table = new PdfPTable(new float[]{34, 17, 17, 16, 16});
+                table.setWidthPercentage(100);
+                table.setSpacingBefore(12);
+                table.getDefaultCell().setPadding(6);
+                table.setHeaderRows(1);
+                for (String column : DISCIPLINE_COLUMNS) table.addCell(new Phrase(column, header));
+                for (var guest : report.guests()) {
+                    table.addCell(new Phrase(guest.fullName(), body));
+                    table.addCell(new Phrase(Long.toString(guest.taken()), body));
+                    table.addCell(new Phrase(Long.toString(guest.completedOnTime()), body));
+                    table.addCell(new Phrase(Long.toString(guest.cancelled()), body));
+                    table.addCell(new Phrase(guest.reliabilityIndex() == null ? "—"
+                            : String.format(Locale.forLanguageTag("ru"), "%.1f %%", guest.reliabilityIndex()), body));
+                }
+                document.add(table);
+            } finally {
+                document.close();
+            }
+            return out.toByteArray();
+        } catch (Exception e) {
+            throw new AppException("Ошибка генерации справки PDF", HttpStatus.INTERNAL_SERVER_ERROR);
+        }
     }
 
     /**
@@ -327,14 +455,8 @@ public class FinanceAndReportService {
                 .filter(a -> a.getStatus() != AssignmentStatus.CANCELLED)
                 .collect(Collectors.groupingBy(a -> a.getTask().getTaskId()));
 
-        try (ByteArrayOutputStream out = new ByteArrayOutputStream();
-             InputStream fontData = BaseFont.class.getResourceAsStream("/font-fallback/LiberationSans-Regular.ttf")) {
-            if (fontData == null) {
-                throw new IllegalStateException("Отсутствует шрифт для PDF");
-            }
-            BaseFont unicodeFont = BaseFont.createFont(
-                    "LiberationSans-Regular.ttf", BaseFont.IDENTITY_H, BaseFont.EMBEDDED,
-                    true, fontData.readAllBytes(), null);
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            BaseFont unicodeFont = loadReportFont();
             Document document = new Document();
             PdfWriter.getInstance(document, out);
             document.open();
@@ -380,6 +502,16 @@ public class FinanceAndReportService {
             return out.toByteArray();
         } catch (Exception e) {
             throw new AppException("Ошибка генерации PDF отчета", HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    private BaseFont loadReportFont() throws Exception {
+        try (InputStream fontData = BaseFont.class.getResourceAsStream("/font-fallback/LiberationSans-Regular.ttf")) {
+            if (fontData == null) {
+                throw new IllegalStateException("Отсутствует шрифт для PDF");
+            }
+            return BaseFont.createFont("LiberationSans-Regular.ttf", BaseFont.IDENTITY_H, BaseFont.EMBEDDED,
+                    true, fontData.readAllBytes(), null);
         }
     }
 }

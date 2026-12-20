@@ -5,6 +5,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import ru.kafpin.eventplanner.dto.task.AssignTaskRequestDto;
 import ru.kafpin.eventplanner.dto.task.BookTaskRequestDto;
 import ru.kafpin.eventplanner.dto.task.CompleteTaskRequestDto;
 import ru.kafpin.eventplanner.dto.task.CreateTaskRequestDto;
@@ -19,6 +20,7 @@ import ru.kafpin.eventplanner.entity.UnitOfMeasure;
 import ru.kafpin.eventplanner.entity.User;
 import ru.kafpin.eventplanner.entity.enums.AssignmentStatus;
 import ru.kafpin.eventplanner.entity.enums.EventMemberRole;
+import ru.kafpin.eventplanner.entity.enums.EventStatus;
 import ru.kafpin.eventplanner.entity.enums.InvitationStatus;
 import ru.kafpin.eventplanner.entity.enums.TaskStatus;
 import ru.kafpin.eventplanner.entity.key.EventMemberId;
@@ -33,23 +35,30 @@ import ru.kafpin.eventplanner.repository.UserRepository;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
 public class TaskService {
 
+    private static final int MAX_ACTIVE_PROPOSALS = 5;
+    private static final List<EventStatus> CLOSED_EVENT_STATUSES = Arrays.stream(EventStatus.values())
+            .filter(EventStatus::isClosed)
+            .toList();
+
     private final TaskRepository taskRepository;
     private final TaskAssignmentRepository assignmentRepository;
     private final EventRepository eventRepository;
-    private final UserRepository userRepository;
     private final TaskCategoryRepository categoryRepository;
     private final UnitOfMeasureRepository unitRepository;
     private final EventMemberRepository eventMemberRepository;
     private final NotificationService notificationService;
+    private final UserRepository userRepository;
 
     @Transactional
     public TaskResponseDto createTask(Long eventId, Long userId, CreateTaskRequestDto request) {
@@ -59,8 +68,13 @@ public class TaskService {
                 .orElseThrow(() -> new AppException("Категория не найдена", HttpStatus.BAD_REQUEST));
         UnitOfMeasure unit = unitRepository.findById(request.getUnitId())
                 .orElseThrow(() -> new AppException("Единица измерения не найдена", HttpStatus.BAD_REQUEST));
+        requireWholePieces(unit, request.getRequiredQuantity());
 
-        TaskStatus status = isStaff(member) ? TaskStatus.APPROVED : TaskStatus.PENDING;
+        boolean staff = isStaff(member);
+        TaskStatus status = staff ? TaskStatus.APPROVED : TaskStatus.PENDING;
+        if (status == TaskStatus.PENDING) {
+            checkProposalLimit(userId);
+        }
         Task task = taskRepository.save(Task.builder()
                 .event(event)
                 .author(member.getUser())
@@ -79,7 +93,20 @@ public class TaskService {
         } else {
             notificationService.notifyNewTaskAdded(task);
         }
-        return mapToDto(task, List.of(), userId, isStaff(member));
+        return mapToDto(task, List.of(), userId, staff);
+    }
+
+    private void checkProposalLimit(Long userId) {
+        // Блокировка автора защищает общий лимит при отправке предложений в разные мероприятия.
+        userRepository.lockForTaskProposals(userId)
+                .orElseThrow(() -> new AppException("Пользователь не найден", HttpStatus.NOT_FOUND));
+        long activeProposals = taskRepository.countByAuthorUserIdAndStatusAndEventStatusNotIn(
+                userId, TaskStatus.PENDING, CLOSED_EVENT_STATUSES);
+        if (activeProposals >= MAX_ACTIVE_PROPOSALS) {
+            throw new AppException("Можно иметь не более " + MAX_ACTIVE_PROPOSALS
+                    + " активных предложений задач. Дождитесь модерации или удалите одно из предложений.",
+                    HttpStatus.CONFLICT);
+        }
     }
 
     @Transactional(readOnly = true)
@@ -88,9 +115,70 @@ public class TaskService {
         Map<Long, List<TaskAssignment>> byTask = assignmentsByTask(eventId);
         return taskRepository.findByEventEventId(eventId).stream()
                 .filter(task -> task.getStatus() == TaskStatus.APPROVED || staff || task.getAuthor().getUserId().equals(userId))
+                .filter(task -> task.getStatus() != TaskStatus.CANCELLED)
                 .sorted(Comparator.comparing(Task::getTaskId))
                 .map(task -> mapToDto(task, byTask.getOrDefault(task.getTaskId(), List.of()), userId, staff))
                 .toList();
+    }
+
+    @Transactional
+    public TaskResponseDto updateTask(Long taskId, Long userId, CreateTaskRequestDto request) {
+        Task task = lockTask(taskId);
+        requireAvailable(task);
+        boolean staff = isStaff(requireAcceptedMember(task.getEvent().getEventId(), userId));
+        requireTaskEditor(task, userId, staff);
+        var assignments = assignmentRepository.findByTaskTaskId(taskId);
+        boolean hasActiveAssignments = assignments.stream().anyMatch(a -> a.getStatus() != AssignmentStatus.CANCELLED);
+        if (hasActiveAssignments && !Objects.equals(task.getUnit().getUnitId(), request.getUnitId())) {
+            throw new AppException("Нельзя менять единицу измерения задачи с бронями", HttpStatus.CONFLICT);
+        }
+        if (request.getRequiredQuantity().compareTo(bookedQuantity(assignments)) < 0) {
+            throw new AppException("Количество не может быть меньше уже забронированного", HttpStatus.CONFLICT);
+        }
+        TaskCategory category = categoryRepository.findById(request.getCategoryId())
+                .orElseThrow(() -> new AppException("Категория не найдена", HttpStatus.BAD_REQUEST));
+        UnitOfMeasure unit = unitRepository.findById(request.getUnitId())
+                .orElseThrow(() -> new AppException("Единица измерения не найдена", HttpStatus.BAD_REQUEST));
+        requireWholePieces(unit, request.getRequiredQuantity());
+
+        task.setTitle(request.getTitle().trim());
+        task.setDescription(request.getDescription());
+        task.setCategory(category);
+        task.setUnit(unit);
+        task.setRequiredQuantity(request.getRequiredQuantity());
+        task.setEstimatedCost(orZero(request.getEstimatedCost()));
+        if (request.getDeadline() != null) {
+            task.setDeadline(request.getDeadline());
+        }
+        return mapToDto(task, assignments, userId, staff);
+    }
+
+    @Transactional
+    public void deleteTask(Long taskId, Long userId) {
+        Task task = lockTask(taskId);
+        boolean staff = isStaff(requireAcceptedMember(task.getEvent().getEventId(), userId));
+        requireTaskEditor(task, userId, staff);
+        if (isDeletionBlocked(assignmentRepository.findByTaskTaskId(taskId))) {
+            throw new AppException("Нельзя удалить задачу с выполнением или внесёнными расходами", HttpStatus.CONFLICT);
+        }
+        // Сохраняем историю броней, включая отмены, сделанные самими участниками.
+        task.setStatus(TaskStatus.CANCELLED);
+    }
+
+    private boolean canManageTask(Task task, Long userId, boolean staff) {
+        return staff || (task.getStatus() == TaskStatus.PENDING && Objects.equals(task.getAuthor().getUserId(), userId));
+    }
+
+    private void requireTaskEditor(Task task, Long userId, boolean staff) {
+        if (!canManageTask(task, userId, staff)) {
+            throw new AppException("Недостаточно прав для изменения задачи", HttpStatus.FORBIDDEN);
+        }
+    }
+
+    private boolean isDeletionBlocked(List<TaskAssignment> assignments) {
+        return assignments.stream().anyMatch(a -> a.getStatus() == AssignmentStatus.COMPLETED
+                || a.getStatus() == AssignmentStatus.CONFIRMED_ON_SITE
+                || orZero(a.getActualExpense()).signum() != 0);
     }
 
     @Transactional
@@ -113,27 +201,41 @@ public class TaskService {
     public void bookTask(Long taskId, Long userId, BookTaskRequestDto request) {
         // Все изменения чек-листа берут одну блокировку до чтения остатка или состояния брони.
         Task task = lockTask(taskId);
+        EventMember member = requireAcceptedMember(task.getEvent().getEventId(), userId);
+        createAssignment(task, member.getUser(), request.getAllocatedQuantity());
+    }
+
+    @Transactional
+    public void assignTask(Long taskId, Long userId, AssignTaskRequestDto request) {
+        Task task = lockTask(taskId);
         Long eventId = task.getEvent().getEventId();
-        requireAcceptedMember(eventId, userId);
+        requireStaff(eventId, userId);
+        EventMember assignee = eventMemberRepository.findById(new EventMemberId(eventId, request.getAssigneeId()))
+                .filter(member -> member.getInvitationStatus() == InvitationStatus.ACCEPTED)
+                .orElseThrow(() -> new AppException("Исполнитель должен подтвердить участие в этом мероприятии",
+                        HttpStatus.BAD_REQUEST));
+        createAssignment(task, assignee.getUser(), request.getAllocatedQuantity());
+    }
+
+    private void createAssignment(Task task, User assignee, BigDecimal quantity) {
         if (task.getStatus() != TaskStatus.APPROVED) {
             throw new AppException("Нельзя забронировать задачу, которая не утверждена", HttpStatus.BAD_REQUEST);
         }
-        BigDecimal remaining = remainingQuantity(task, bookedQuantity(activeAssignments(taskId)));
-        if (request.getAllocatedQuantity().compareTo(remaining) > 0) {
+        requireWholePieces(task.getUnit(), quantity);
+        BigDecimal remaining = remainingQuantity(task, bookedQuantity(activeAssignments(task.getTaskId())));
+        if (quantity.compareTo(remaining) > 0) {
             throw new AppException("Превышен доступный объем для бронирования. Доступно для брони: " + remaining,
                     HttpStatus.BAD_REQUEST);
         }
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new AppException("Пользователь не найден", HttpStatus.NOT_FOUND));
         assignmentRepository.save(TaskAssignment.builder()
                 .task(task)
-                .user(user)
-                .allocatedQuantity(request.getAllocatedQuantity())
+                .user(assignee)
+                .allocatedQuantity(quantity)
                 .status(AssignmentStatus.BOOKED)
                 .actualExpense(BigDecimal.ZERO)
                 .build());
 
-        if (checkIfAllTasksFullyBooked(eventId)) {
+        if (checkIfAllTasksFullyBooked(task.getEvent().getEventId())) {
             notificationService.notifyAllTasksBooked(task.getEvent());
         }
     }
@@ -165,22 +267,36 @@ public class TaskService {
         requireStatus(assignment, AssignmentStatus.BOOKED, "Выполнить можно только активную бронь");
         assignment.setStatus(AssignmentStatus.COMPLETED);
         assignment.setActualExpense(expense);
-        assignment.setCompletedAt(LocalDateTime.now());
+        recordCompletion(assignment);
         assignmentRepository.save(assignment);
         notificationService.notifyTaskCompleted(assignment);
     }
 
     @Transactional
-    public void verifyOnSite(Long assignmentId, Long userId) {
+    @CacheEvict(value = "users", key = "#result")
+    public Long verifyOnSite(Long assignmentId, Long userId) {
         TaskAssignment assignment = lockAssignment(assignmentId);
         requireStaff(assignment.getTask().getEvent().getEventId(), userId);
+        Long participantId = assignment.getUser().getUserId();
         if (assignment.getStatus() == AssignmentStatus.CONFIRMED_ON_SITE) {
-            return;
+            return participantId;
         }
-        requireStatus(assignment, AssignmentStatus.COMPLETED, "Подтвердить можно только выполненную задачу");
+        if (assignment.getStatus() == AssignmentStatus.BOOKED && !participantId.equals(userId)) {
+            recordCompletion(assignment);
+        } else {
+            requireStatus(assignment, AssignmentStatus.COMPLETED,
+                    "Подтвердить можно выполненную бронь или активную бронь другого участника");
+        }
         assignment.setStatus(AssignmentStatus.CONFIRMED_ON_SITE);
         assignmentRepository.save(assignment);
         notificationService.notifyTaskConfirmedOnSite(assignment);
+        return participantId;
+    }
+
+    private void recordCompletion(TaskAssignment assignment) {
+        LocalDateTime completedAt = LocalDateTime.now();
+        assignment.setCompletedAt(completedAt);
+        assignment.setCompletedOnTime(AssignmentDiscipline.isOnTime(assignment, completedAt));
     }
 
     private Task lockTask(Long taskId) {
@@ -195,8 +311,16 @@ public class TaskService {
         Long eventId = assignmentRepository.findEventId(assignmentId)
                 .orElseThrow(() -> new AppException("Бронь не найдена", HttpStatus.NOT_FOUND));
         lockOpenEvent(eventId);
-        return assignmentRepository.findById(assignmentId)
+        TaskAssignment assignment = assignmentRepository.findById(assignmentId)
                 .orElseThrow(() -> new AppException("Бронь не найдена", HttpStatus.NOT_FOUND));
+        requireAvailable(assignment.getTask());
+        return assignment;
+    }
+
+    private void requireAvailable(Task task) {
+        if (task.getStatus() == TaskStatus.CANCELLED) {
+            throw new AppException("Задача удалена", HttpStatus.CONFLICT);
+        }
     }
 
     private Event lockOpenEvent(Long eventId) {
@@ -269,20 +393,35 @@ public class TaskService {
         return task.getRequiredQuantity().subtract(booked).max(BigDecimal.ZERO);
     }
 
+    private void requireWholePieces(UnitOfMeasure unit, BigDecimal quantity) {
+        if (unit == null || unit.getShortName() == null) return;
+        String name = unit.getShortName().trim().replace(".", "");
+        if ("шт".equalsIgnoreCase(name) && quantity.stripTrailingZeros().scale() > 0) {
+            throw new AppException("Для штук укажите целое количество", HttpStatus.BAD_REQUEST);
+        }
+    }
+
     private TaskResponseDto mapToDto(Task task, List<TaskAssignment> assignments, Long userId, boolean staff) {
         BigDecimal booked = bookedQuantity(assignments);
         List<TaskAssignmentResponseDto> visibleAssignments = assignments.stream()
-                .filter(assignment -> staff || assignment.getUser().getUserId().equals(userId))
+                .filter(assignment -> staff || assignment.getUser().getUserId().equals(userId)
+                        || assignment.getStatus() != AssignmentStatus.CANCELLED)
                 .sorted(Comparator.comparing(TaskAssignment::getAssignmentId))
                 .map(assignment -> new TaskAssignmentResponseDto(
                         assignment.getAssignmentId(), fullName(assignment.getUser()), assignment.getAllocatedQuantity(),
-                        assignment.getActualExpense(), assignment.getStatus(), assignment.getUser().getUserId().equals(userId)))
+                        staff || assignment.getUser().getUserId().equals(userId) ? assignment.getActualExpense() : null,
+                        assignment.getStatus(), assignment.getUser().getUserId().equals(userId)))
                 .toList();
 
+        boolean editable = canManageTask(task, userId, staff);
         return TaskResponseDto.builder()
                 .taskId(task.getTaskId())
                 .title(task.getTitle())
                 .description(task.getDescription())
+                .categoryId(task.getCategory().getCategoryId())
+                .unitId(task.getUnit().getUnitId())
+                .editable(editable)
+                .deletable(editable && !isDeletionBlocked(assignments))
                 .categoryName(task.getCategory().getName())
                 .unitShortName(task.getUnit().getShortName())
                 .requiredQuantity(task.getRequiredQuantity())

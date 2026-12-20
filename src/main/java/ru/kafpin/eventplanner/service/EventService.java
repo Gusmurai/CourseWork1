@@ -9,8 +9,10 @@ import ru.kafpin.eventplanner.dto.event.EventMemberResponseDto;
 import ru.kafpin.eventplanner.dto.event.EventResponseDto;
 import ru.kafpin.eventplanner.entity.*;
 import ru.kafpin.eventplanner.entity.enums.EventMemberRole;
+import ru.kafpin.eventplanner.entity.enums.AssignmentStatus;
 import ru.kafpin.eventplanner.entity.enums.EventStatus;
 import ru.kafpin.eventplanner.entity.enums.InvitationStatus;
+import ru.kafpin.eventplanner.entity.enums.Role;
 import ru.kafpin.eventplanner.entity.enums.TaskStatus;
 import ru.kafpin.eventplanner.entity.key.EventMemberId;
 import ru.kafpin.eventplanner.exception.AppException;
@@ -33,6 +35,7 @@ public class EventService {
     private final UserRepository userRepository;
     private final EventMemberRepository eventMemberRepository;
     private final TaskRepository taskRepository;
+    private final TaskAssignmentRepository assignmentRepository;
     private final NotificationService notificationService;
     @Transactional
     public EventResponseDto createEvent(Long creatorId, CreateEventRequestDto request) {
@@ -45,9 +48,12 @@ public class EventService {
         EventTemplate template = null;
         if (request.getTemplateId() != null) {
             template = templateRepository.findById(request.getTemplateId())
+                    .filter(item -> item.isAvailableTo(creatorId))
                     .orElseThrow(() -> new AppException("Шаблон не найден", HttpStatus.BAD_REQUEST));
         }
 
+        String location = request.getFinalLocation() == null ? null : request.getFinalLocation().strip();
+        if (location != null && location.isEmpty()) location = null;
         // 1. Создаем мероприятие
         Event event = Event.builder()
                 .creator(creator)
@@ -55,7 +61,9 @@ public class EventService {
                 .type(eventType)
                 .title(request.getTitle().trim())
                 .description(request.getDescription())
-                .status(EventStatus.PLANNING)
+                .finalDate(request.getFinalDate())
+                .finalLocation(location)
+                .status(request.getFinalDate() != null && location != null ? EventStatus.CONFIRMED : EventStatus.PLANNING)
                 .build();
 
         event = eventRepository.save(event);
@@ -120,6 +128,9 @@ public class EventService {
         for (Long userId : new LinkedHashSet<>(userIds)) {
             User userToInvite = userRepository.findById(userId)
                     .orElseThrow(() -> new AppException("Пользователь с ID " + userId + " не найден", HttpStatus.NOT_FOUND));
+            if (userToInvite.getRole() == Role.ROLE_ADMIN) {
+                throw new AppException("Администратора нельзя пригласить на мероприятие", HttpStatus.FORBIDDEN);
+            }
 
             EventMemberId memberId = new EventMemberId(eventId, userId);
             if (!eventMemberRepository.existsById(memberId)) {
@@ -210,17 +221,44 @@ public class EventService {
     }
 
     @Transactional(readOnly = true)
-    public List<EventMemberResponseDto> getMembers(Long eventId, Long organizerId) {
-        requireOrganizer(eventId, organizerId);
+    public List<EventMemberResponseDto> getMembers(Long eventId, Long userId) {
+        EventResponseDto event = getEvent(eventId, userId);
+        boolean organizer = event.getMemberRole() == EventMemberRole.ORGANIZER;
+        var usersWithAssignments = organizer && !event.getStatus().isClosed()
+                ? assignmentRepository.findByTaskEventEventId(eventId).stream()
+                .filter(assignment -> assignment.getStatus() != AssignmentStatus.CANCELLED
+                        && assignment.getTask().getStatus() != TaskStatus.CANCELLED)
+                .map(assignment -> assignment.getUser().getUserId()).collect(java.util.stream.Collectors.toSet())
+                : java.util.Set.<Long>of();
         return eventMemberRepository.findByIdEventId(eventId).stream()
                 .filter(member -> member.getInvitationStatus() == InvitationStatus.ACCEPTED)
                 .map(member -> {
                     User user = member.getUser();
-                    return new EventMemberResponseDto(user.getUserId(),
-                            user.getFirstName() + " " + user.getLastName(), user.getEmail(), member.getRole());
+                    boolean removable = organizer && !event.getStatus().isClosed()
+                            && member.getRole() != EventMemberRole.ORGANIZER
+                            && !usersWithAssignments.contains(user.getUserId());
+                    return new EventMemberResponseDto(user.getUserId(), user.getFirstName() + " " + user.getLastName(),
+                            organizer ? user.getEmail() : null, member.getRole(), removable, user.getAvatarUrl());
                 })
                 .sorted(Comparator.comparing(EventMemberResponseDto::fullName).thenComparing(EventMemberResponseDto::userId))
                 .toList();
+    }
+
+    @Transactional
+    public void removeMember(Long eventId, Long organizerId, Long targetId) {
+        Event event = findEventForUpdate(eventId);
+        requireOrganizer(eventId, organizerId);
+        requireOpenEvent(event);
+        var target = eventMemberRepository.findById(new EventMemberId(eventId, targetId));
+        if (target.isEmpty()) return;
+        if (target.get().getRole() == EventMemberRole.ORGANIZER) {
+            throw new AppException("Нельзя удалить организатора", HttpStatus.BAD_REQUEST);
+        }
+        if (assignmentRepository.existsByTaskEventEventIdAndUserUserIdAndStatusNotAndTaskStatusNot(
+                eventId, targetId, AssignmentStatus.CANCELLED, TaskStatus.CANCELLED)) {
+            throw new AppException("У участника есть активные или выполненные брони", HttpStatus.CONFLICT);
+        }
+        eventMemberRepository.delete(target.get());
     }
 
     /**
@@ -235,9 +273,7 @@ public class EventService {
     public EventResponseDto rescheduleEvent(Long eventId, Long userId, LocalDateTime newDate, String newLocation) {
         Event event = findEventForUpdate(eventId);
         requireOrganizer(eventId, userId);
-        if (event.getStatus() != EventStatus.CONFIRMED || event.getFinalDate() == null) {
-            throw new AppException("Перенести можно только подтверждённое мероприятие с датой", HttpStatus.CONFLICT);
-        }
+        requireOpenEvent(event);
         if (newDate == null && (newLocation == null || newLocation.isBlank())) {
             throw new AppException("Укажите новую дату или место", HttpStatus.BAD_REQUEST);
         }
@@ -246,19 +282,22 @@ public class EventService {
         if (location != null && location.isBlank()) {
             throw new AppException("Место не должно быть пустым", HttpStatus.BAD_REQUEST);
         }
-        if (!date.isAfter(LocalDateTime.now())) {
+        if (date != null && !date.isAfter(LocalDateTime.now())) {
             throw new AppException("Новая дата и время должны быть в будущем", HttpStatus.BAD_REQUEST);
         }
-        if (date.equals(event.getFinalDate()) && java.util.Objects.equals(location, event.getFinalLocation())) {
+        if (java.util.Objects.equals(date, event.getFinalDate()) && java.util.Objects.equals(location, event.getFinalLocation())) {
             return mapToDto(event, EventMemberRole.ORGANIZER);
         }
         event.setFinalDate(date);
         event.setFinalLocation(location);
+        if (event.getStatus() == EventStatus.PLANNING && date != null && location != null) {
+            event.setStatus(EventStatus.CONFIRMED);
+        }
         eventRepository.save(event);
 
         String title = event.getTitle();
         List<User> recipients = eventRecipients(eventId);
-        recipients.forEach(user -> notificationService.notifyEventRescheduled(title, date, location, user));
+        if (date != null) recipients.forEach(user -> notificationService.notifyEventRescheduled(title, date, location, user));
         return mapToDto(event, EventMemberRole.ORGANIZER);
     }
 
@@ -287,6 +326,8 @@ public class EventService {
                 .creatorName(event.getCreator().getFirstName() + " " + event.getCreator().getLastName())
                 .finalDate(event.getFinalDate())
                 .finalLocation(event.getFinalLocation())
+                .votingClosesAt(event.getVotingClosesAt())
+                .votingClosed(event.isVotingClosed())
                 .createdAt(event.getCreatedAt())
                 .build();
     }
